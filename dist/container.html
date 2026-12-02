@@ -2,6 +2,9 @@
 <html>
 
 <head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy"
+    content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:">
   <style>
     @charset "UTF-8";
 
@@ -4757,7 +4760,8 @@
     }
   </style>
   <script>
-    const ipc = require("electron").ipcRenderer;
+    // Sandboxed page: the preload exposes only the container channels.
+    const ipc = window.notificationIpc;
 
     ipc.on("notification-add", (e, options) => {
       const domParser = new DOMParser();

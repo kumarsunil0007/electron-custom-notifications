@@ -35,7 +35,6 @@ var __importStar = (this && this.__importStar) || (function () {
 Object.defineProperty(exports, "__esModule", { value: true });
 const electron_1 = require("electron");
 const path = __importStar(require("path"));
-const url = __importStar(require("url"));
 /**
  * Container where Notifications are pushed into.
  *
@@ -97,66 +96,78 @@ class NotificationContainer {
         options.transparent = true;
         options.x = displayWidth - NotificationContainer.CONTAINER_WIDTH;
         options.y = 0;
+        // The container page runs sandboxed and isolated, without Node: notification content is
+        // HTML from the caller, so a mistake there must not reach Node or the app's IPC. The
+        // preload exposes only the container's own channels (window.notificationIpc).
         options.webPreferences = {
-            nodeIntegration: true,
-            contextIsolation: false,
-        }; // Since we're not displaying untrusted content
-        // (all links are opened in a real browser window), we can enable this.
+            sandbox: true,
+            contextIsolation: true,
+            nodeIntegration: false,
+            nodeIntegrationInWorker: false,
+            nodeIntegrationInSubFrames: false,
+            webSecurity: true,
+            allowRunningInsecureContent: false,
+            webviewTag: false,
+            spellcheck: false,
+            devTools: Boolean(devTools),
+            preload: path.join(__dirname, "preload.js"),
+        };
         this.window = new electron_1.BrowserWindow(options);
-        // const distPath = path.join(__dirname, 'dist');
         this.window.setVisibleOnAllWorkspaces(true);
-        //  this.window.loadFile(path.join(__dirname, "container.html"));
-        // this.window.loadFile(path.join(__dirname, "container.html"));
-        const pluginPath = path.join(process.resourcesPath, "plugin-assets", "container.html");
-        this.window.loadURL(url.format({
-            pathname: pluginPath,
-            protocol: "file:",
-            slashes: true,
-        }));
-        //this.window.loadFile("./container.html");
+        // The page ships with the package (inside the app's asar archive when packaged).
+        const contents = this.window.webContents;
+        contents.setWindowOpenHandler(() => ({ action: "deny" }));
+        contents.on("will-navigate", (event) => event.preventDefault());
+        contents.on("will-attach-webview", (event) => event.preventDefault());
+        this.window.loadFile(path.join(__dirname, "container.html"));
         this.window.setIgnoreMouseEvents(true, { forward: true });
         this.window.showInactive();
         if (devTools) {
             this.window.webContents.openDevTools({ mode: "detach" });
         }
-        // ipcMain.on("notification-clicked", (e: any, id: string) => {
-        //   const notification = this.notifications.find(
-        //     notification => notification.id == id
-        //   );
-        //   if (notification) {
-        //     notification.emit("click");
-        //   }
-        // });
-        electron_1.ipcMain.on("notification-clicked", (e, data) => {
-            let id = data;
-            let action = null;
-            if (typeof data === "object") {
-                id = data.id;
-                action = data.action;
-            }
-            const notification = this.notifications.find((notification) => notification.id == id);
-            if (notification) {
-                notification.emit("click", action);
-            }
-        });
-        electron_1.ipcMain.on("delete-clicked", (e, id) => {
-            const notification = this.notifications.find((notification) => notification.id == id);
-            if (notification) {
-                notification.emit("deleted");
-            }
-        });
-        electron_1.ipcMain.on("notification-closed", (e, id) => {
-            const notification = this.notifications.find((notification) => notification.id == id);
-            if (notification) {
-                this.removeNotification(notification);
-            }
-        });
-        electron_1.ipcMain.on("make-clickable", (e) => {
-            this.window && this.window.setIgnoreMouseEvents(false);
-        });
-        electron_1.ipcMain.on("make-unclickable", (e) => {
-            this.window && this.window.setIgnoreMouseEvents(true, { forward: true });
-        });
+        // Messages are taken from this container's page only, and the listeners go away with it.
+        const fromContainer = (e) => e.sender === contents;
+        const find = (id) => this.notifications.find((notification) => notification.id === id);
+        const listeners = {
+            "notification-clicked": (e, data) => {
+                if (!fromContainer(e))
+                    return;
+                const id = data && typeof data === "object" ? data.id : data;
+                const action = data && typeof data === "object" && typeof data.action === "string"
+                    ? data.action
+                    : null;
+                const notification = find(id);
+                if (notification)
+                    notification.emit("click", action);
+            },
+            "delete-clicked": (e, id) => {
+                if (!fromContainer(e))
+                    return;
+                const notification = find(id);
+                if (notification)
+                    notification.emit("deleted");
+            },
+            "notification-closed": (e, id) => {
+                if (!fromContainer(e))
+                    return;
+                const notification = find(id);
+                if (notification)
+                    this.removeNotification(notification);
+            },
+            "make-clickable": (e) => {
+                if (!fromContainer(e))
+                    return;
+                this.window && this.window.setIgnoreMouseEvents(false);
+            },
+            "make-unclickable": (e) => {
+                if (!fromContainer(e))
+                    return;
+                this.window && this.window.setIgnoreMouseEvents(true, { forward: true });
+            },
+        };
+        for (const [channel, listener] of Object.entries(listeners)) {
+            electron_1.ipcMain.on(channel, listener);
+        }
         this.window.webContents.on("did-finish-load", () => {
             this.ready = true;
             if (NotificationContainer.CUSTOM_STYLES) {
@@ -166,6 +177,9 @@ class NotificationContainer {
             this.notifications.forEach(this.displayNotification);
         });
         this.window.on("closed", () => {
+            for (const [channel, listener] of Object.entries(listeners)) {
+                electron_1.ipcMain.removeListener(channel, listener);
+            }
             this.window = null;
         });
     }
