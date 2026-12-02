@@ -1,10 +1,10 @@
 import {
   BrowserWindow,
   BrowserWindowConstructorOptions,
+  IpcMainEvent,
   ipcMain,
 } from "electron";
 import * as path from "path";
-import * as url from "url";
 import Notification from "./Notification";
 
 /**
@@ -77,95 +77,76 @@ class NotificationContainer {
     options.transparent = true;
     options.x = displayWidth - NotificationContainer.CONTAINER_WIDTH;
     options.y = 0;
+    // The container page runs sandboxed and isolated, without Node: notification content is
+    // HTML from the caller, so a mistake there must not reach Node or the app's IPC. The
+    // preload exposes only the container's own channels (window.notificationIpc).
     options.webPreferences = {
-      nodeIntegration: true,
-      contextIsolation: false,
-    }; // Since we're not displaying untrusted content
-    // (all links are opened in a real browser window), we can enable this.
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      nodeIntegrationInWorker: false,
+      nodeIntegrationInSubFrames: false,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+      webviewTag: false,
+      spellcheck: false,
+      devTools: Boolean(devTools),
+      preload: path.join(__dirname, "preload.js"),
+    };
 
     this.window = new BrowserWindow(options);
-    // const distPath = path.join(__dirname, 'dist');
     this.window.setVisibleOnAllWorkspaces(true);
 
-    //  this.window.loadFile(path.join(__dirname, "container.html"));
-    // this.window.loadFile(path.join(__dirname, "container.html"));
+    // The page ships with the package (inside the app's asar archive when packaged).
+    const contents = this.window.webContents;
+    contents.setWindowOpenHandler(() => ({ action: "deny" }));
+    contents.on("will-navigate", (event) => event.preventDefault());
+    contents.on("will-attach-webview", (event) => event.preventDefault());
+    this.window.loadFile(path.join(__dirname, "container.html"));
 
-    const pluginPath = path.join(
-      process.resourcesPath,
-      "plugin-assets",
-      "container.html",
-    );
-
-    this.window.loadURL(
-      url.format({
-        pathname: pluginPath,
-        protocol: "file:",
-        slashes: true,
-      }),
-    );
-
-    //this.window.loadFile("./container.html");
     this.window.setIgnoreMouseEvents(true, { forward: true });
     this.window.showInactive();
     if (devTools) {
       this.window.webContents.openDevTools({ mode: "detach" });
     }
 
-    // ipcMain.on("notification-clicked", (e: any, id: string) => {
-    //   const notification = this.notifications.find(
-    //     notification => notification.id == id
-    //   );
-
-    //   if (notification) {
-    //     notification.emit("click");
-    //   }
-    // });
-
-    ipcMain.on("notification-clicked", (e: any, data: any) => {
-      let id = data;
-      let action = null;
-
-      if (typeof data === "object") {
-        id = data.id;
-        action = data.action;
-      }
-
-      const notification = this.notifications.find(
-        (notification) => notification.id == id,
-      );
-
-      if (notification) {
-        notification.emit("click", action);
-      }
-    });
-
-    ipcMain.on("delete-clicked", (e: any, id: string) => {
-      const notification = this.notifications.find(
-        (notification) => notification.id == id,
-      );
-
-      if (notification) {
-        notification.emit("deleted");
-      }
-    });
-
-    ipcMain.on("notification-closed", (e: any, id: string) => {
-      const notification = this.notifications.find(
-        (notification) => notification.id == id,
-      );
-
-      if (notification) {
-        this.removeNotification(notification);
-      }
-    });
-
-    ipcMain.on("make-clickable", (e: any) => {
-      this.window && this.window.setIgnoreMouseEvents(false);
-    });
-
-    ipcMain.on("make-unclickable", (e: any) => {
-      this.window && this.window.setIgnoreMouseEvents(true, { forward: true });
-    });
+    // Messages are taken from this container's page only, and the listeners go away with it.
+    const fromContainer = (e: IpcMainEvent) => e.sender === contents;
+    const find = (id: unknown) =>
+      this.notifications.find((notification) => notification.id === id);
+    const listeners: Record<string, (e: IpcMainEvent, ...args: any[]) => void> = {
+      "notification-clicked": (e, data) => {
+        if (!fromContainer(e)) return;
+        const id = data && typeof data === "object" ? data.id : data;
+        const action =
+          data && typeof data === "object" && typeof data.action === "string"
+            ? data.action
+            : null;
+        const notification = find(id);
+        if (notification) notification.emit("click", action);
+      },
+      "delete-clicked": (e, id) => {
+        if (!fromContainer(e)) return;
+        const notification = find(id);
+        if (notification) notification.emit("deleted");
+      },
+      "notification-closed": (e, id) => {
+        if (!fromContainer(e)) return;
+        const notification = find(id);
+        if (notification) this.removeNotification(notification);
+      },
+      "make-clickable": (e) => {
+        if (!fromContainer(e)) return;
+        this.window && this.window.setIgnoreMouseEvents(false);
+      },
+      "make-unclickable": (e) => {
+        if (!fromContainer(e)) return;
+        this.window && this.window.setIgnoreMouseEvents(true, { forward: true });
+      },
+    };
+    for (const [channel, listener] of Object.entries(listeners)) {
+      ipcMain.on(channel, listener);
+    }
 
     this.window.webContents.on("did-finish-load", () => {
       this.ready = true;
@@ -180,6 +161,9 @@ class NotificationContainer {
     });
 
     this.window.on("closed", () => {
+      for (const [channel, listener] of Object.entries(listeners)) {
+        ipcMain.removeListener(channel, listener);
+      }
       this.window = null;
     });
   }
